@@ -156,6 +156,7 @@ struct HandSnapshot
 {
     JoyconRawState raw;
     bool connected = false;
+    float camGrip = 0.0f, camPinch = 0.0f;   // hand gestures seen by the webcam (experimental)
     vr::DriverPose_t pose = BasePose();
 };
 
@@ -421,7 +422,8 @@ public:
     }
 
     // Called from RunFrame.
-    void UpdateInputs(const JoyconRawState& rawIn, bool suppressStick, const DriverConfig& config)
+    void UpdateInputs(const JoyconRawState& rawIn, bool suppressStick, const DriverConfig& config,
+                      float camGrip = 0.0f, float camPinch = 0.0f)
     {
         if (ObjectId() == vr::k_unTrackedDeviceIndexInvalid) return;
 
@@ -447,6 +449,9 @@ public:
                 actions[kv.second] = actions[kv.second] || ReadButton(rawIn, kv.first);
             }
         }
+        // webcam gestures (experimental): closed hand = grip, pinch = trigger
+        if (camGrip > 0.6f) actions[VrBooleanAction::Grip] = true;
+        if (camPinch > 0.6f) actions[VrBooleanAction::TriggerClick] = true;
         for (const auto& kv : actionHandles_)
         {
             in->UpdateBooleanComponent(kv.second, actions[kv.first], 0.0);
@@ -612,7 +617,7 @@ public:
         {
             const JoyconHand hand = i == 0 ? JoyconHand::Left : JoyconHand::Right;
             const bool suppress = snap.lookMode && config.look.stickHand == hand;
-            controllers_[i]->UpdateInputs(snap.hands[i].raw, suppress, config);
+            controllers_[i]->UpdateInputs(snap.hands[i].raw, suppress, config, snap.hands[i].camGrip, snap.hands[i].camPinch);
         }
 
         vr::VREvent_t ev;
@@ -810,6 +815,31 @@ private:
                 }
                 continue;
             }
+            // Hands seen by the webcam (experimental): "JVRP" 1 then for each hand:
+            // valid u8, right, up, forward (metres), grip, pinch (0..1)
+            if (n >= 47 && std::memcmp(buf, "JVRP", 4) == 0 && buf[4] == 1)
+            {
+                const auto nowP = std::chrono::steady_clock::now();
+                for (int k = 0; k < 2; ++k)
+                {
+                    const uint8_t* q = buf + 5 + k * 21;
+                    if (!q[0]) continue;
+                    float v[5];
+                    std::memcpy(v, q + 1, sizeof(v));
+                    bool ok = true;
+                    for (float f : v) ok = ok && std::isfinite(f);
+                    if (!ok) continue;
+                    CamHand& c = camHand_[k];
+                    // sideways/up move the hand (optional in the app); forward/back is how far
+                    // THIS arm reaches, along the direction the Joy-Con points
+                    c.target = Vec3{std::clamp<double>(v[0], -0.6, 0.6), std::clamp<double>(v[1], -0.6, 0.6), 0.0};
+                    c.reach = std::clamp(v[2], -0.2f, 0.7f);
+                    c.grip = v[3];
+                    c.pinch = v[4];
+                    c.last = nowP;
+                }
+                continue;
+            }
             Switch2Packet p;
             if (!switch2::Parse(buf, static_cast<size_t>(n), p)) continue;
             const int i = p.hand == JoyconHand::Left ? 0 : 1;
@@ -854,8 +884,21 @@ private:
     }
 #endif
 
+    void UpdateCamHands()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& c : camHand_)
+        {
+            const bool fresh = now - c.last < std::chrono::milliseconds(400);
+            const Vec3 goal = fresh ? c.target : Vec3{0, 0, 0};
+            c.offset = c.offset + (goal - c.offset) * 0.05;   // smooth (~20 ms), and slide back if the hand is lost
+            if (!fresh) { c.grip = 0.0f; c.pinch = 0.0f; }
+        }
+    }
+
     void UpdateHmdPose()
     {
+        UpdateCamHands();
         // webcam head tracking only turns the view (hands stay with the body), and fades out if
         // the app stops sending (camera turned off / app closed)
         if (std::chrono::steady_clock::now() - lastHeadTrack_ > std::chrono::milliseconds(700))
@@ -1082,7 +1125,36 @@ private:
         {
             const HandConfig& cfg = i == 0 ? rt_.config.left : rt_.config.right;
             const bool held = !cfg.extendButton.empty() && ReadButton(raw[i], cfg.extendButton);
-            const double target = (extendMode_ || held) ? cfg.extendDistance : 0.0;
+
+            // Push to reach: a quick push forward stretches THIS arm; a quick pull back, or
+            // pointing down, brings it back. After each change, ignore the opposite jolt that
+            // comes from stopping the movement.
+            float push = 0, pull = 0;
+            trackers_[i].TakePushPeaks(push, pull);
+            const auto nowT = std::chrono::steady_clock::now();
+            const bool settled = nowT - reachChanged_[i] > std::chrono::milliseconds(450);
+            const float thr = std::max(0.5f, rt_.config.arm.pushG);
+            if (rt_.config.arm.pushToReach && settled && trackers_[i].HasData())
+            {
+                if (!reach_[i] && push > thr)
+                {
+                    reach_[i] = true;
+                    reachChanged_[i] = nowT;
+                }
+                else if (reach_[i] && (pull < -thr || trackers_[i].PointingDown()))
+                {
+                    reach_[i] = false;
+                    reachChanged_[i] = nowT;
+                }
+            }
+            if (!rt_.config.arm.pushToReach) reach_[i] = false;
+            double target = (extendMode_ || held || reach_[i]) ? cfg.extendDistance : 0.0;
+            // webcam reach (experimental): the camera measures how far this hand is from its
+            // normal spot; the bigger of the two wins, and the arm can also pull back a little
+            if (std::chrono::steady_clock::now() - camHand_[i].last < std::chrono::milliseconds(400))
+            {
+                target = std::max(target, static_cast<double>(camHand_[i].reach));
+            }
             handRt_[i].extend += (target - handRt_[i].extend) * std::min(1.0, dt * 12.0);
         }
     }
@@ -1195,7 +1267,9 @@ private:
                     pose.deviceIsConnected = h.connected;
                     pose.poseIsValid = h.connected && trackers_[i].HasData();
                     pose.result = pose.poseIsValid ? vr::TrackingResult_Running_OK : vr::TrackingResult_Running_OutOfRange;
-                    const Vec3 pos = head + bodyYaw.Rotate(trackers_[i].HandOffsetFromHead(handRt_[i].extend));
+                    const Vec3 pos = head + bodyYaw.Rotate(trackers_[i].HandOffsetFromHead(handRt_[i].extend) + camHand_[i].offset);
+                    h.camGrip = camHand_[i].grip;
+                    h.camPinch = camHand_[i].pinch;
                     pose.qRotation = ToVr(bodyYaw * trackers_[i].ControllerOrientation());
                     // Prediction: tell SteamVR how fast the hand is turning and that the data is a
                     // little old, so it draws the hand where it will be (hides Bluetooth delay).
@@ -1269,6 +1343,15 @@ private:
     double headPitch_ = 0.0;
     bool lookMode_ = false;
     bool extendMode_ = false;   // arms stretched forward (Capture held)
+    bool reach_[2] = {false, false};                     // one arm stretched by "push to reach"
+    struct CamHand
+    {
+        Vec3 target, offset;
+        float reach = 0.0f;
+        float grip = 0.0f, pinch = 0.0f;
+        std::chrono::steady_clock::time_point last{};
+    } camHand_[2];
+    std::chrono::steady_clock::time_point reachChanged_[2]{};
     uint8_t recenterCount_ = 0;
     double headTrackYaw_ = 0.0, headTrackPitch_ = 0.0;
     std::chrono::steady_clock::time_point lastHeadTrack_{};

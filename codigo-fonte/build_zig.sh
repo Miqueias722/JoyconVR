@@ -4,7 +4,7 @@
 # Uso: ./build_zig.sh <pasta deps com hidapi/ e json/> <python com ziglang>
 set -euo pipefail
 DEPS=${1:-../../deps}
-PY=${2:-python}
+PY=${2:-/c/JoyconVR/dev/buildenv/Scripts/python.exe}
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$HERE/build/win64"
 mkdir -p "$OUT/obj"

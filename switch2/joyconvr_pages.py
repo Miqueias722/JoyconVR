@@ -107,6 +107,36 @@ def read_number(app_dir, section, key, default):
         return default
 
 
+def read_key(app_dir, section, key, default):
+    try:
+        with open(driver_config_path(app_dir), encoding="utf-8") as f:
+            cfg = json.loads(strip_comments(f.read()))
+        return cfg.get(section, {}).get(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def write_key(app_dir, section, key, value):
+    """Grava "key": valor dentro de "section" do config.json; cria a linha se nao existir
+    (configuracoes de versoes antigas nao tem as opcoes novas)."""
+    path = driver_config_path(app_dir)
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    val = ("true" if value else "false") if isinstance(value, bool) else f"{value:g}"
+    s = text.find(f'"{section}"')
+    if s < 0:
+        raise RuntimeError(f"config.json sem a secao {section}")
+    open_brace = text.index("{", s)
+    close_brace = text.index("}", open_brace)
+    m = re.compile(r'("' + re.escape(key) + r'"\s*:\s*)(true|false|-?[0-9.]+)').search(text, open_brace, close_brace)
+    if m:
+        text = text[:m.start(2)] + val + text[m.end(2):]
+    else:
+        text = text[:open_brace + 1] + f'\n    "{key}": {val},' + text[open_brace + 1:]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
 def read_vibration(app_dir):
     try:
         with open(driver_config_path(app_dir), encoding="utf-8") as f:
@@ -377,7 +407,11 @@ class SettingsPage(tk.Frame):
         tk.Label(d, text="Quanto o braço estica", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
             row=3, column=0, sticky="w")
         self._scale(d, 0.1, 0.8, 0.05, reach, self.set_reach, 160).grid(row=3, column=1, sticky="w")
-        tk.Label(d, text="(segure o Captura para esticar)", bg=CARD, fg=FAINT, font=(FONT, 8)).grid(
+        self.push_on = tk.BooleanVar(value=bool(read_key(app_dir, "arm", "push_to_reach", True)))
+        tk.Checkbutton(d, text="Esticar empurrando o Joy-Con", variable=self.push_on,
+                       command=lambda: self._driver_key("arm", "push_to_reach", self.push_on.get()),
+                       bg=CARD, fg=TEXT, selectcolor=BG, activebackground=CARD, activeforeground=TEXT,
+                       font=(FONT, 9), bd=0, highlightthickness=0, cursor="hand2").grid(
             row=3, column=2, columnspan=2, sticky="w", padx=(12, 0))
         vib_on, vib_strength = read_vibration(app_dir)
         self.vib_on = tk.BooleanVar(value=vib_on)
@@ -388,8 +422,14 @@ class SettingsPage(tk.Frame):
         tk.Label(d, text="Força da vibração", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(
             row=4, column=2, sticky="w", padx=(12, 0))
         self._scale(d, 0.1, 1.0, 0.05, vib_strength, self.set_vib_strength, 160).grid(row=4, column=3, sticky="w")
+        tk.Label(d, text="Força do empurrão", bg=CARD, fg=MUTED, font=(FONT, 9)).grid(row=5, column=0, sticky="w")
+        push_g = float(read_key(app_dir, "arm", "push_g", 1.2))
+        self._scale(d, 0.6, 3.0, 0.1, push_g, lambda v: self._driver_key("arm", "push_g", round(v, 2)),
+                    160).grid(row=5, column=1, sticky="w")
+        tk.Label(d, text="empurre = estica · puxe ou aponte p/ baixo = volta", bg=CARD, fg=FAINT,
+                 font=(FONT, 8)).grid(row=5, column=2, columnspan=2, sticky="w", padx=(12, 0))
         self.driver_status = tk.Label(d, text="", bg=CARD, fg=MUTED, font=(FONT, 8))
-        self.driver_status.grid(row=5, column=0, columnspan=4, sticky="w")
+        self.driver_status.grid(row=6, column=0, columnspan=4, sticky="w")
 
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", pady=(6, 0))
@@ -427,6 +467,18 @@ class SettingsPage(tk.Frame):
 
     def set_camera(self, k):
         self._driver([("look", "yaw_speed_deg", round(140 * k)), ("look", "pitch_speed_deg", round(90 * k))])
+
+    def _driver_key(self, section, key, value):
+        if getattr(self, "_pending_key", None):
+            self.after_cancel(self._pending_key)
+
+        def go():
+            try:
+                write_key(self.app_dir, section, key, value)
+                self.driver_status.configure(text="salvo ✓", fg=OK)
+            except Exception as e:  # noqa: BLE001
+                self.driver_status.configure(text=f"erro: {e}", fg="#ff5b6b")
+        self._pending_key = self.after(300, go)
 
     def set_vib_strength(self, value):
         self.vib_strength = value

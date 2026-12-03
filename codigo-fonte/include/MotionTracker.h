@@ -28,6 +28,12 @@ public:
     // Position relative to the eyes in body space (metres).
     Vec3 HandOffsetFromHead(double extend) const;
 
+    // Strongest push forward (+) and pull back (-) since the last call, in g with gravity removed,
+    // measured along the direction the controller points. Used for "push to reach".
+    void TakePushPeaks(float& forward, float& backward);
+    // Is the controller pointing well below the horizon?
+    bool PointingDown() const;
+
     // For tests/diagnostics.
     Quat SensorToWorld() const { return q_; }
     Vec3 GyroBias() const { return bias_; }
@@ -42,6 +48,7 @@ private:
 
     Quat q_;                    // sensor -> filter world (Z up)
     Vec3 omega_;                // last gyro rate, sensor frame (rad/s), for pose prediction
+    float pushPeak_ = 0.0f, pullPeak_ = 0.0f;
     bool initialized_ = false;
     Vec3 bias_;                 // raw gyro bias (LSB)
     Vec3 gyroMean_;             // running mean of raw gyro (LSB)

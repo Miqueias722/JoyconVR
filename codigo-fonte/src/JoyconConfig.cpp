@@ -174,6 +174,8 @@ DriverConfig JoyconConfig::LoadFromFile(const std::string& configPath, std::stri
         a.upperArm = it->value("upper_arm", a.upperArm);
         a.forearm = it->value("forearm", a.forearm);
         a.elbowFollow = it->value("elbow_follow", a.elbowFollow);
+        a.pushToReach = it->value("push_to_reach", a.pushToReach);
+        a.pushG = it->value("push_g", a.pushG);
     }
 
     if (auto it = j.find("imu"); it != j.end() && it->is_object())

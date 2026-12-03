@@ -42,7 +42,10 @@
     "shoulder_z": 0.05,
     "upper_arm": 0.28,
     "forearm": 0.30,
-    "elbow_follow": 0.8
+    "elbow_follow": 0.8,
+    // empurrar o Joy-Con rapido pra frente estica aquele braco; puxar ou apontar pra baixo volta
+    "push_to_reach": true,
+    "push_g": 1.2
   },
 
   "imu": {

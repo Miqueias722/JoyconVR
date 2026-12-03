@@ -205,7 +205,7 @@ class App:
         tabs = tk.Frame(pad, bg=BG)
         tabs.pack(fill="x", pady=(8, 0))
         self.tab_buttons = {}
-        for key, label in (("home", "Início"), ("controls", "Controles"), ("calibrate", "Calibrar"), ("head", "Cabeça"), ("settings", "Ajustes")):
+        for key, label in (("home", "Início"), ("controls", "Controles"), ("calibrate", "Calibrar"), ("head", "Câmera"), ("settings", "Ajustes")):
             b = tk.Label(tabs, text=label, bg=BG, fg=MUTED, font=(FONT, 10, "bold"), padx=14, pady=6, cursor="hand2")
             b.pack(side="left")
             b.bind("<Button-1>", lambda e, k=key: self.show_page(k))

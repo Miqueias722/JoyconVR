@@ -99,6 +99,19 @@ void MotionTracker::AddSample(const ImuSample& s, double dt)
         omega = omega + measuredUp.Cross(predictedUp) * (imu_.tiltCorrection * trust);
     }
 
+    // --- Push / pull along the pointing direction (gravity removed), for "push to reach".
+    if (accelNorm > 0.2 && accelNorm < 6.0)
+    {
+        const Vec3 linear = q_.Rotate(accel) - Vec3{0, 0, 1};      // world, in g
+        const Vec3 pointing = q_.Rotate(ForwardAxis());
+        const double along = linear.Dot(pointing);
+        if (std::isfinite(along))
+        {
+            pushPeak_ = std::max(pushPeak_, static_cast<float>(along));
+            pullPeak_ = std::min(pullPeak_, static_cast<float>(along));
+        }
+    }
+
     // --- Integrate body rates.
     const double angle = omega.Length() * dt;
     if (angle > 1e-12)
@@ -155,6 +168,20 @@ void MotionTracker::Recenter()
     const Vec3 pointing = vr.Rotate({0, 0, -1});
     yawOffset_ = Quat::AxisAngle({0, 1, 0}, -YawOf(pointing));
     centered_ = true;
+}
+
+void MotionTracker::TakePushPeaks(float& forward, float& backward)
+{
+    forward = pushPeak_;
+    backward = pullPeak_;
+    pushPeak_ = 0.0f;
+    pullPeak_ = 0.0f;
+}
+
+bool MotionTracker::PointingDown() const
+{
+    const Vec3 dir = ControllerOrientation().Rotate({0, 0, -1});
+    return dir.y < -0.75;   // about 50 degrees below the horizon
 }
 
 Vec3 MotionTracker::AngularVelocity() const

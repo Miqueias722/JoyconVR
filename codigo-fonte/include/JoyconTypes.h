@@ -147,6 +147,8 @@ struct ArmConfig
     float upperArm = 0.28f;
     float forearm = 0.30f;
     float elbowFollow = 0.35f;  // 0 = elbow never moves, 1 = arm is a stiff stick
+    bool pushToReach = true;    // quick push forward stretches that arm, quick pull back retracts
+    float pushG = 1.2f;         // how hard the push must be (in g, gravity removed)
 };
 
 struct ImuConfig

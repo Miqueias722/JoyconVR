@@ -36,6 +36,11 @@ DEFAULTS = {
     "invert_pitch": False,
     "head_view": True,      # virar a visao do jogo com a cabeca
     "vrchat": False,        # mandar olhos e boca para o VRChat (OSC)
+    "hands": False,         # EXPERIMENTAL: maos pela webcam (posicao + gestos)
+    "hand_gestures": False, # mao fechada = segurar, pinca = gatilho (segurando o Joy-Con confunde)
+    "hands_full": False,    # tambem mexer a mao pros lados/cima pela camera (so o esticar por padrao)
+    "hand_scale": 1.5,      # quanto a mao do jogo anda em relacao a sua
+    "hands_swap": False,    # se a webcam confundir as maos
 }
 
 VRCHAT_ADDR = ("127.0.0.1", 9000)     # porta padrao do OSC do VRChat (no proprio PC)
@@ -64,9 +69,9 @@ def settings():
     return h
 
 
-def model_path():
+def model_path(name="face_landmarker.task"):
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, "models", "face_landmarker.task")
+    return os.path.join(base, "models", name)
 
 
 class HeadTracker:
@@ -87,6 +92,11 @@ class HeadTracker:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.expr = {"olhos": 0.0, "boca": 0.0, "sorriso": 0.0}   # para os indicadores da aba
         self.blink_base = 0.3
+        self.hand_points = []        # pontos das maos (para desenhar)
+        self.hand_info = {}
+        self.hand_base = {}          # posicao neutra de cada mao (zerada no toque do Captura)
+        self.hand_size = {}          # tamanho suavizado de cada mao
+        self.hand_recenter = False
 
     # --- controle
     def running(self):
@@ -105,10 +115,84 @@ class HeadTracker:
 
     def recenter(self):
         self.recenter_flag = True
+        self.hand_recenter = True
 
     def snapshot(self):
         with self.lock:
             return list(self.points), self.head, self.view, self.fps, self.status
+
+    def hands_snapshot(self):
+        with self.lock:
+            return [list(h) for h in self.hand_points], dict(self.hand_info)
+
+    # --- maos (experimental)
+    def _hands(self, res):
+        """Posicao de cada mao (pra frente/tras pelo tamanho na imagem) e gestos -> driver."""
+        cfg = settings()
+        now = time.perf_counter()
+        found = []
+        for pts, hd in zip(res.hand_landmarks or [], res.handedness or []):
+            # tamanho da palma: o maior lado do "triangulo" pulso / base do indicador / base do
+            # mindinho. Usar o maior lado deixa a medida estavel quando a mao gira (segurando o
+            # Joy-Con a palma fica de lado) e quando os dedos fecham.
+            def d(a, b):
+                return math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y)
+            size = max(d(0, 5), d(0, 17), d(5, 17), d(0, 9))
+            if size < 0.02:
+                continue
+            cx = (pts[0].x + pts[5].x + pts[9].x + pts[17].x) / 4
+            cy = (pts[0].y + pts[5].y + pts[9].y + pts[17].y) / 4
+            palm = d(0, 9) or size
+            fingers = sum(math.hypot(pts[i].x - pts[0].x, pts[i].y - pts[0].y) for i in (8, 12, 16, 20)) / 4 / palm
+            pinch = d(4, 8) / palm
+            # o MediaPipe imagina a imagem espelhada; a webcam manda sem espelhar
+            guess = 1 if hd[0].category_name == "Left" else 0
+            found.append([guess, cx, cy, size, fingers, pinch, [(p.x, p.y) for p in pts]])
+        # com as duas maos na imagem, a posicao decide (mais confiavel que o palpite do rastreador):
+        # imagem sem espelho -> a mao mais a ESQUERDA da imagem e a mao DIREITA da pessoa
+        if len(found) == 2:
+            found.sort(key=lambda f: f[1])
+            found[0][0], found[1][0] = 1, 0
+        seen = {}
+        drawn = []
+        for f in found:
+            hand = 1 - f[0] if cfg.get("hands_swap") else f[0]
+            seen[hand] = tuple(f[1:6])
+            drawn.append(f[6])
+        if self.hand_recenter:
+            self.hand_base = {}
+            self.hand_size = {}
+            self.hand_recenter = False
+        scale = float(cfg.get("hand_scale", 1.5))
+        gestures = bool(cfg.get("hand_gestures", True))
+        full = bool(cfg.get("hands_full", False))
+        pkt = bytearray(b"JVRP\x01")
+        info = {}
+        for hand in (0, 1):
+            if hand not in seen:
+                pkt += bytes(21)
+                continue
+            cx, cy, size, fingers, pinch = seen[hand]
+            # suaviza o tamanho (a medida treme um pouco de uma imagem para outra)
+            prev = self.hand_size.get(hand, size)
+            size = prev + (size - prev) * 0.35
+            self.hand_size[hand] = size
+            base = self.hand_base.setdefault(hand, (cx, cy, size))   # primeira vez = posicao normal
+            ratio = size / base[2]
+            forward = 0.6 * (1 - 1 / max(ratio, 0.3)) * scale         # mao maior na imagem = mais perto da tela
+            if abs(forward) < 0.03:                                   # ignora mexidinhas de menos de 3 cm
+                forward = 0.0
+            right = (base[0] - cx) * 0.8 * scale if full else 0.0     # imagem sem espelho: x menor = direita
+            up = (base[1] - cy) * 0.6 * scale if full else 0.0
+            grip = max(0.0, min(1.0, (1.45 - fingers) / 0.45)) if gestures else 0.0
+            pinch_v = max(0.0, min(1.0, (0.35 - pinch) / 0.2)) if gestures else 0.0
+            pkt += b"\x01" + struct.pack("<5f", right, up, forward, grip, pinch_v)
+            info[hand] = {"frente": forward, "fechada": grip, "pinca": pinch_v, "t": now}
+        try:
+            self.sock.sendto(bytes(pkt), bridge.DRIVER_ADDR)
+        except OSError:
+            pass
+        self._set(hand_points=drawn, hand_info=info)
 
     def expressions(self):
         with self.lock:
@@ -149,6 +233,7 @@ class HeadTracker:
             self._set(status=f"erro no rastreador: {e}")
             return
         self._set(status="procurando seu rosto...")
+        hand_lm = None
         t0 = time.perf_counter()
         last_ts = -1
         frames, fps_t = 0, time.perf_counter()
@@ -167,8 +252,23 @@ class HeadTracker:
                 if ts <= last_ts:
                     ts = last_ts + 1
                 last_ts = ts
-                res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)), ts)
-                del rgb
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb))
+                res = lm.detect_for_video(mp_img, ts)
+                if settings().get("hands"):
+                    if hand_lm is None:
+                        try:
+                            hopts = vision.HandLandmarkerOptions(
+                                base_options=mpp.BaseOptions(model_asset_path=model_path("hand_landmarker.task")),
+                                running_mode=vision.RunningMode.VIDEO, num_hands=2,
+                                min_hand_detection_confidence=0.5, min_tracking_confidence=0.4)
+                            hand_lm = vision.HandLandmarker.create_from_options(hopts)
+                        except Exception as e:  # noqa: BLE001
+                            self._set(status=f"erro no rastreador de mãos: {e}")
+                    if hand_lm is not None:
+                        self._hands(hand_lm.detect_for_video(mp_img, ts))
+                elif self.hand_points:
+                    self._set(hand_points=[])
+                del rgb, mp_img
                 frames += 1
                 if time.perf_counter() - fps_t >= 1.0:
                     self._set(fps=frames / (time.perf_counter() - fps_t))
